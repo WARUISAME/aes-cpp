@@ -36,6 +36,16 @@ CBCモードで暗号化する際、IV（初期化ベクトル）はライブラ
 
 ### インクルード
 `#include "AES.h"`
+
+### 出力バッファと固定 AAD の再利用
+
+- CBC 暗号化の `encrypt_cbc_into()` は、`(平文サイズ / 16) * 16 + 32` バイトのバッファへ IV と暗号文を書き込みます。復号には `decrypt_cbc_into()` を使えます。
+- GCM-SIV 暗号化の `encrypt_gcm_siv_into()` には、平文サイズに28バイトを足したバッファを渡します。`decrypt_gcm_siv_into(暗号文, 出力, 作業領域, AAD)` は、認証成功時に出力と作業領域を交換します。同じサイズのレコードを繰り返し復号する場合は、独立した2本のベクターをあらかじめ必要サイズに確保できます。
+- 同じ AAD 全体を同じ鍵で使う場合は `AES::GcmFixedAad context(key, aad);` を一度構築し、`encrypt_into()` または `decrypt_into()` を呼び出します。nonce を指定する `encrypt_with_nonce_into()` を使う場合は、同じ鍵に対して毎回異なる nonce を渡してください。
+- ハードウェア経路では、256 KiB 以上の CBC 復号と GCM 暗号化に共有の補助スレッドを使います。別の呼び出しが補助スレッドを使用中の場合は、呼び出し元のスレッドだけで処理します。
+- 呼び出し元の1スレッドだけで比較・運用するには、CMake の構成時に `-DAES_CPP_ENABLE_BULK_THREADS=OFF` を指定します。
+- x64 の Windows と Linux では、CMake が NASM を検出すると AES-256 CBC 復号と GCM のアセンブリ実装もビルドします。実行時の CPU 機能に応じて C++ 実装へ切り替えます。
+
 ### 基本的な使い方
 
 #### ソフトウェア実装

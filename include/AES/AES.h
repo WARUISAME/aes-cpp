@@ -11,6 +11,8 @@
 #include <random>
 #include <cstring>
 #include <array>
+#include <atomic>
+#include <mutex>
 
 // AES-NI
 #include <immintrin.h>
@@ -25,8 +27,18 @@
 
 // https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.197.pdf
 
+namespace aes_detail {
+struct GcmNativeHash {
+    static constexpr size_t powerCount = sizeof(void*) == 8 ? 32 : 0;
+    std::array<std::array<uint8_t, 16>, powerCount> powers;
+    std::array<std::array<uint8_t, 16>, powerCount / 2> halves;
+};
+}
+
 class AES {
 public:
+    class GcmFixedAad;
+    // Pass false to use the software AES and GHASH paths.
     AES(const std::vector<uint8_t>& cipherKey, const bool aesniflag = true);
     AES(const AES& other);
 
@@ -42,8 +54,16 @@ public:
     // CBC has no authentication; use GCM/GCM-SIV for untrusted messages.
     std::vector<uint8_t> encrypt_cbc(const std::vector<uint8_t>& plainText);
 
+    // Write IV || PKCS#7-padded ciphertext into a disjoint caller buffer.
+    size_t encrypt_cbc_into(const std::vector<uint8_t>& plainText, uint8_t* output, size_t outputSize);
+
     // Decrypt using CBC mode
     std::vector<uint8_t> decrypt_cbc(const std::vector<uint8_t>& cipherText);
+
+    // Validate PKCS#7 padding before writing. Return the plaintext length.
+    // The output must have room for that length and must not overlap cipherText.
+    // Extra bytes are untouched. A null output is allowed for empty plaintext.
+    size_t decrypt_cbc_into(const std::vector<uint8_t>& cipherText, uint8_t* output, size_t outputSize);
 
     // Encrypt using GCM mode
     std::vector<uint8_t> encrypt_gcm(const std::vector<uint8_t>& plainText,
@@ -55,125 +75,121 @@ public:
                                       const std::vector<uint8_t>& nonce,
                                       const std::vector<uint8_t>& additionalData = {});
 
+    // Write nonce || ciphertext || tag into a writable buffer of at least
+    // plainText.size() + 28 bytes and return the number of bytes written.
+    // The written range must not overlap any input. Extra bytes are untouched.
+    size_t encrypt_gcm_into(const std::vector<uint8_t>& plainText, uint8_t* output,
+                            size_t outputSize, const std::vector<uint8_t>& additionalData = {});
+
+    // Same buffer contract as encrypt_gcm_into. Use a unique 12-byte nonce
+    // for every message under a key.
+    size_t encrypt_gcm_with_nonce_into(const std::vector<uint8_t>& plainText,
+                                     const std::vector<uint8_t>& nonce, uint8_t* output,
+                                     size_t outputSize, const std::vector<uint8_t>& additionalData = {});
+
     // Decrypt using GCM mode
     std::vector<uint8_t> decrypt_gcm(const std::vector<uint8_t>& cipherText,
                                       const std::vector<uint8_t>& additionalData = {});
+
+    // Authenticate nonce || ciphertext || tag before writing plaintext.
+    // The output range must not overlap either input. Extra bytes are untouched.
+    // Returns the plaintext size. A null output is allowed for empty plaintext.
+    size_t decrypt_gcm_into(const std::vector<uint8_t>& cipherText, uint8_t* output,
+                            size_t outputSize, const std::vector<uint8_t>& additionalData = {});
 
     // Encrypt using GCM-SIV mode (RFC 8452)
     // AES-128 and AES-256 only (AES-192 is not defined for GCM-SIV)
     std::vector<uint8_t> encrypt_gcm_siv(const std::vector<uint8_t>& plainText,
                                           const std::vector<uint8_t>& additionalData = {});
 
+    // Same output format and buffer requirements as encrypt_gcm_into.
+    size_t encrypt_gcm_siv_into(const std::vector<uint8_t>& plainText, uint8_t* output,
+                                size_t outputSize, const std::vector<uint8_t>& additionalData = {});
+
     // Decrypt using GCM-SIV mode (RFC 8452)
     std::vector<uint8_t> decrypt_gcm_siv(const std::vector<uint8_t>& cipherText,
                                           const std::vector<uint8_t>& additionalData = {});
 
+    // Decrypt into scratch, then swap it with output on successful authentication.
+    // Output and scratch must differ from each other and from both inputs.
+    // Scratch receives the previous output.
+    size_t decrypt_gcm_siv_into(const std::vector<uint8_t>& cipherText, std::vector<uint8_t>& output,
+                                std::vector<uint8_t>& scratch, const std::vector<uint8_t>& additionalData = {});
+
 private:
-    // --- ソフトウェア実装の関数 ---
-    
-    // Stateの各バイトをS-boxで置換
-    State subBytes(const State& s);
+    struct GcmAadInput {
+        const uint8_t* data;
+        size_t size;
+        const std::array<uint8_t, 16>* state;
 
-    // Stateの各バイトを左にシフト
-    State shiftRows(const State& s);
-
-    // Stateの各列に対して多項式操作を行う
-    State mixColumns(const State& s);
-
-    // subBytesの逆変換
-    State invSubBytes(const State& s);
-
-    // shiftRowsの逆変換
-    State invShiftRows(const State& s);
-
-    // mixColumnsの逆変換
-    State invMixColumns(const State& s);
-
-    // StateとRoundKeyのXOR演算
-    State addRoundKey(const State& st, size_t round);
-    
-    // 32bitのワードの各バイトにS-box置換
-    uint32_t subWord(uint32_t word);
-
-    // 32bitのワードを1バイト左にシフト
-    uint32_t rotWord(uint32_t word);
-
-    // 暗号化キーから各ラウンドキーを生成
-    std::vector<uint32_t> keyExpansion();
+        GcmAadInput(const std::vector<uint8_t>& aad) : data(aad.data()), size(aad.size()), state(nullptr) {}
+        GcmAadInput(size_t aadSize, const std::array<uint8_t, 16>& hash)
+            : data(nullptr), size(aadSize), state(&hash) {}
+    };
 
     // --- GCM実装の関数 ---
     
-    // GCMを使用してCTRモードで暗号化/復号化
-    std::vector<uint8_t> encryptGCM_ctr(const std::vector<uint8_t>& plainText, const std::vector<uint8_t>& iv, uint32_t counterStart = 2);
-    std::vector<uint8_t> decryptGCM_ctr(const std::vector<uint8_t>& cipherText, const std::vector<uint8_t>& iv, uint32_t counterStart = 2);
-    
-    // GF(2^128) での乗算
-    std::vector<uint8_t> gfMultiply(const std::vector<uint8_t>& x, const std::vector<uint8_t>& y);
-    
-    // GHASH関数
-    std::vector<uint8_t> ghash(const std::vector<uint8_t>& h, const std::vector<uint8_t>& data);
-    
-    // カウンターブロックの生成
-    std::vector<uint8_t> generateCounterBlock(const std::vector<uint8_t>& iv, uint32_t counter);
-    
-    // GCTR関数（CTRモードの暗号化/復号化）
-    std::vector<uint8_t> gctr(const std::vector<uint8_t>& icb, const std::vector<uint8_t>& data);
+    void gcmCtr(const uint8_t* input, size_t size, const uint8_t* nonce, uint8_t* output);
+    static void softwareCtr(const uint8_t* input, size_t size, const std::array<uint8_t, 16>& initial,
+                            uint32_t counter, bool littleEndian, uint8_t* output,
+                            const uint32_t* roundKeys, size_t rounds);
+    void gcmCtrAesNi(const uint8_t* input, size_t size, const uint8_t* nonce, uint8_t* output,
+                     uint32_t counter = 2) const;
+    void gcmCtrAesNiWide(const uint8_t* input, size_t size, __m128i nonceBlock, uint8_t* output,
+                         uint32_t counter) const;
+    void gcmCtrAesNiTail(const uint8_t* input, size_t size, const __m128i& nonce,
+                         uint32_t counter, uint8_t* output) const;
+    void encryptGcmStitched(const uint8_t* input, size_t size, const uint8_t* nonce,
+                            const GcmAadInput& aad, uint8_t* output) const;
+    const aes_detail::GcmNativeHash* prepareGcmNativeHash(size_t dataSize, size_t aadSize = 0) const;
+    bool tryEncryptGcmParallel(const uint8_t* input, size_t size, const uint8_t* nonce,
+                              const GcmAadInput& aad, uint8_t* output) const;
+    void encryptGcmBlock(const uint8_t* input, uint8_t* output);
+    void writeGcmRecord(const std::vector<uint8_t>& plainText, const uint8_t* nonce,
+                        const GcmAadInput& aad, uint8_t* output);
+    size_t encryptGcmInto(const std::vector<uint8_t>& plainText, const std::vector<uint8_t>* nonce,
+                          const GcmAadInput& aad, uint8_t* output, size_t outputSize);
+    size_t decryptGcmInto(const std::vector<uint8_t>& record, const GcmAadInput& aad,
+                          uint8_t* output, size_t outputSize);
+    size_t gcmPlaintextSize(size_t recordSize, size_t aadSize) const;
+    void authenticateGcmRecord(const uint8_t* record, size_t size, const GcmAadInput& aad);
+    void decryptGcmPayload(const uint8_t* record, size_t size, uint8_t* output);
+    void gcmTag(const uint8_t* nonce, const GcmAadInput& aad,
+                const uint8_t* ciphertext, size_t size, uint8_t* tag);
 
     // --- GCM-SIV実装の関数 (RFC 8452) ---
+    struct GcmSivKey;
+    void deriveGcmSivKeys(const uint8_t* nonce, std::array<uint8_t, 16>& authKey,
+                          uint8_t* encKey) const;
+    void gcmSivTag(const uint8_t* nonce, const std::array<uint8_t, 16>& authKey,
+                   const std::vector<uint8_t>& aad, const std::vector<uint8_t>& plainText,
+                   const GcmSivKey& encryptionKey, uint8_t* tag);
+    void writeGcmSivRecord(const std::vector<uint8_t>& plainText, const std::vector<uint8_t>& aad, uint8_t* output);
+    void decryptGcmSivRecord(const uint8_t* record, std::vector<uint8_t>& plainText, const std::vector<uint8_t>& aad);
+    size_t gcmSivPlaintextSize(size_t recordSize, size_t aadSize) const;
+    void validateGcmSivKey() const;
     
-    // POLYVAL用のGF(2^128)乗算（LE convention, reducing polynomial: x^128+x^127+x^126+x^121+1）
-    std::vector<uint8_t> polyvalMultiply(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b);
-    
-    // POLYVAL関数
-    std::vector<uint8_t> polyval(const std::vector<uint8_t>& h, const std::vector<uint8_t>& data);
-    
-    // GCM-SIV鍵導出（master keyからauth_keyとenc_keyを導出）
-    void deriveGcmSivKeys(const std::vector<uint8_t>& nonce,
-                           std::vector<uint8_t>& authKey,
-                           std::vector<uint8_t>& encKey);
-    
-    // GCM-SIV用CTRモード暗号化/復号化（tagをカウンター初期値として使用）
-    std::vector<uint8_t> gcmSivCtr(const std::vector<uint8_t>& tag,
-                                    const std::vector<uint8_t>& data,
-                                    const std::vector<uint8_t>& encKey);
-    
-    // 定数時間比較（タイミング攻撃対策）
-    bool constantTimeCompare(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b);
-
     // --- AES-NI実装の関数 ---
     
     // AES-NIを使用してCBCモードで暗号化
-    std::vector<uint8_t> encryptAESNI_cbc(const std::vector<uint8_t>& plainText);
+    void writeCbcRecord(const std::vector<uint8_t>& plainText, uint8_t* output);
     // AES-NIを使用してCBCモードで復号化
-    std::vector<uint8_t> decryptAESNI_cbc(const std::vector<uint8_t>& cipherText);
+    void decryptCbcAesNiBlocks(const uint8_t* input, size_t size, uint8_t* output) const;
+    void decryptCbcBlocks(const uint8_t* input, size_t size, uint8_t* output);
+    size_t cbcPayloadSize(size_t recordSize) const;
+    size_t cbcRecordSize(size_t plainSize) const;
 
     // AES-NIを使用してブロックを暗号化
     __m128i encryptBlock(__m128i block) const;
     // AES-NIを使用してブロックを復号化
     __m128i decryptBlock(__m128i block) const;
 
-    // AES-128 のキー拡張用
-    inline __m128i aes128AssistImpl(__m128i temp1, __m128i temp2);
-    // AES-192 のキー拡張用
-    inline void aes192Assist(__m128i* temp1, __m128i* temp2, __m128i* temp3);
-
-    // AES-256 のキー拡張用
-    inline void key256Assist1(__m128i* temp1, __m128i* temp2);
-    inline void key256Assist2(__m128i* temp1, __m128i* temp3);
-
     // --- 共通の関数 ---
     
     // Generate a vector of random bytes of a given size.
     static std::vector<uint8_t> generateRandomBytes(size_t length);
 
-    // XOR two vectors
-    std::vector<uint8_t> xorVectors(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b);
 
-    // Pad the input to be a multiple of 16 bytes (PKCS7 padding)
-    std::vector<uint8_t> padInput(const std::vector<uint8_t>& input);
-
-    // Remove padding from the decrypted text
-    std::vector<uint8_t> removePadding(const std::vector<uint8_t>& paddedInput);
 
     // 32bitのワードを4バイトの配列に変換
     std::vector<uint8_t> word2ByteArray(uint32_t word);
@@ -181,15 +197,14 @@ private:
     // 4バイトの配列を32bitのワードに変換
     uint32_t byteArray2Word(const std::vector<uint8_t>& byteArray);
 
-    // AES-NIがCPUにあるのか判定するプログラム
-    bool checkAESNISupport(const bool aesniflag);
-
     // メモリをゼロクリアする
-    void secureZeroMemory(void* ptr, size_t len);
+    static void secureZeroMemory(void* ptr, size_t len);
 
 private:
     // AES-NIがサポートされているか true: サポートされている false: サポートされていない
     bool aesniSupported = false;
+    bool ghashClmulSupported = false;
+    bool wideAesSupported = false;
 
     const uint8_t AES_128 = 16;
     const uint8_t AES_192 = 24;
@@ -197,7 +212,6 @@ private:
 
     std::vector<uint8_t> key; // 暗号キー
 
-    const uint8_t Nb = 4; // ブロックサイズ (ワード単位)
     uint8_t Nk = 0;       // キー長 (ワード単位)
     uint8_t Nr = 0;       // ラウンド数
 
@@ -218,9 +232,34 @@ private:
     std::vector<RoundKey> rdKey;
     std::vector<RoundKey> decKey;
 
+    // Powers H through H^8 in the accelerated GHASH representation.
+    std::array<std::array<uint8_t, 16>, 8> gcmHashPowers{};
+    mutable aes_detail::GcmNativeHash gcmNativeHash;
+    mutable std::once_flag gcmNativeHashOnce;
+    mutable std::atomic<bool> gcmNativeHashReady{false};
+
     // GCM用の定数
     const uint8_t gcmIvSize = 12;    // GCMでは96ビット（12バイト）のIVを推奨
     const uint8_t gcmTagSize = 16;   // 認証タグのサイズ（128ビット）
 
-    std::vector<uint32_t> keyScheduleWords; // ソフトウェア実装用の鍵スケジュール
+    std::vector<uint32_t> fixslicedKeys;
+};
+
+// An AES-GCM key and a reusable GHASH state for the same complete AAD.
+// Each encryption still requires a fresh nonce under this key.
+class AES::GcmFixedAad {
+public:
+    GcmFixedAad(const std::vector<uint8_t>& key, const std::vector<uint8_t>& aad,
+                bool aesniflag = true);
+    ~GcmFixedAad();
+
+    size_t encrypt_into(const std::vector<uint8_t>& plaintext, uint8_t* output, size_t outputSize);
+    size_t encrypt_with_nonce_into(const std::vector<uint8_t>& plaintext, const std::vector<uint8_t>& nonce,
+                                   uint8_t* output, size_t outputSize);
+    size_t decrypt_into(const std::vector<uint8_t>& record, uint8_t* output, size_t outputSize);
+
+private:
+    AES aes_;
+    const size_t aadSize_;
+    std::array<uint8_t, 16> hash_{};
 };

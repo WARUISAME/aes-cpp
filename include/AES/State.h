@@ -1,4 +1,7 @@
 ﻿#pragma once
+#include <array>
+#include <cstdint>
+#include <stdexcept>
 #include <vector>
 #include <string>
 #include <iomanip>
@@ -7,7 +10,6 @@
 class State {
 public:
     State(const std::vector<uint8_t>& b){
-        s.resize(16,0);
         if(b.size() > 16){
             throw std::invalid_argument("State constructor: input vector too large");
         }
@@ -30,7 +32,11 @@ public:
     }
 
     std::vector<uint8_t> getBytes() const {
-        return s;
+        return {s.begin(), s.end()};
+    }
+
+    uint8_t* data() {
+        return s.data();
     }
 
     void set(int r,int c,uint8_t value){
@@ -49,5 +55,5 @@ public:
     }
 
 private:
-    std::vector<uint8_t> s;
+    std::array<uint8_t, 16> s{};
 };

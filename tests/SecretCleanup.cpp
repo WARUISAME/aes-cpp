@@ -92,6 +92,27 @@ int main() {
             return 3;
         }
     }
+    const std::vector<uint8_t> plaintext(64, 0xA5), aad(17, 0x37);
+    for (bool hardware : {false, true}) {
+        for (size_t keyBytes : {size_t(16), size_t(32)}) {
+            AES aes(std::vector<uint8_t>(keyBytes, 0xA5), hardware);
+            std::vector<uint8_t> record(plaintext.size() + 28), output(plaintext.size()), scratch(plaintext.size());
+            bool completed = false;
+            failAfter = 0;
+            watching = true;
+            try {
+                completed = aes.encrypt_gcm_siv_into(plaintext, record.data(), record.size(), aad) == record.size() &&
+                            aes.decrypt_gcm_siv_into(record, output, scratch, aad) == plaintext.size();
+            } catch (const std::bad_alloc&) {
+            }
+            watching = false;
+            failAfter = -1;
+            if (!completed || output != plaintext || uncleared) {
+                std::puts("GCM-SIV reused-buffer operation allocated memory or returned the wrong result");
+                return 4;
+            }
+        }
+    }
     std::puts("Secret-copy cleanup and allocation-failure tests passed");
     return 0;
 }
